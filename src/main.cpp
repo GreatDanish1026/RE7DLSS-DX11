@@ -1,8 +1,10 @@
-// RE7DLSS-DX11: a ReShade add-on for Resident Evil 7's DirectX 11 build (Steam beta branch
-// dx11_non-rt) that replaces the game's TAA with DLSS or FSR (upscaler.cpp). This file is the
-// binding tracking it relies on and the frame capture tool that found the passes (docs/FINDINGS.md).
+// RE7DLSS-DX11: DLSS or FSR in place of the TAA of Resident Evil 7's DirectX 11 build (Steam beta
+// branch dx11_non-rt), upscaler.cpp. Since 2.0 a REFramework plugin (reframework\plugins\RE7DLSS-DX11.dll)
+// with its own D3D11 hook layer (src/rdx) in place of ReShade. This file: the game's state the
+// add-on follows (resources, shaders, bindings, constant buffers), logging, crashes, and the frame
+// capture tool that found the passes (docs/FINDINGS.md).
 //
-// Frame capture (overlay button, or F10 with ReShade.ini [RE7DLSS-DX11] CaptureHotkey=1) records
+// Frame capture (overlay button, or F10 with RE7DLSS-DX11.ini [RE7DLSS-DX11] CaptureHotkey=1) records
 // two frames to RE7DLSS-DX11-frame-N.txt next to re7.exe:
 //   - every compute dispatch and every full-screen draw (up to 4 vertices / 6 indices, one
 //     instance), with a stable id of its shaders (FNV-1a of the bytecode), the viewport, render
@@ -11,7 +13,7 @@
 //   - other draws only as a count between those passes, plus copies, resolves and which device
 //     context recorded them (deferred contexts' work appears where the immediate context runs it).
 // D3D11 keeps bindings until they're changed, so they're tracked all the time, not only while
-// recording. Shaders listed in ReShade.ini [RE7DLSS-DX11] DumpShaders=ps1234abcd,cs... also get
+// recording. Shaders listed in RE7DLSS-DX11.ini [RE7DLSS-DX11] DumpShaders=ps1234abcd,cs... also get
 // their bytecode saved and their constant buffers dumped (from the CPU's last write to them).
 
 #define WIN32_LEAN_AND_MEAN
@@ -35,6 +37,11 @@
 
 #include "common.hpp"
 #include "version.h"
+
+// The rdx hook layer (src/rdx), in place of ReShade since 2.0.
+reshade::api::device* rdx_GameDevice();
+void rdx_InstallEarly(HMODULE self);
+extern bool rdx_Blocked;  // 1.x still installed (rdx_overlay.cpp shows why nothing runs)
 
 extern "C" __declspec(dllexport) const char* NAME = RD_PRODUCT;
 extern "C" __declspec(dllexport) const char* DESCRIPTION = "DLSS in place of " RD_GAME "'s TAA (in development).";
@@ -93,7 +100,10 @@ std::string Format(const char* fmt, ...) {
 
 // ---------------------------------------------------------------- crash catcher
 //
-// Logs the first access violations with this add-on on the stack (module + offset and a stack).
+// Faults with this add-on on the stack: logged (module + offset and a stack, first three) and
+// <product>-crash.dmp written next to the exe. Since 2.0.2 also faults elsewhere (each place once,
+// may be handled) and, through the unhandled-exception filter, the crash that ends the game
+// (as the D3D12 mods' 2.0.2).
 
 HMODULE g_self = nullptr;
 void* g_veh = nullptr;
@@ -102,34 +112,150 @@ std::atomic<int> g_faults{0};
 std::string ModuleOffset(const void* addr) {
     HMODULE m = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCWSTR>(addr), &m) || !m)
-        return Format("%p", addr);
+                            static_cast<LPCWSTR>(addr), &m) || !m) {
+        char b[32];
+        snprintf(b, sizeof(b), "%p", addr);
+        return b;
+    }
     char name[MAX_PATH] = {};
     GetModuleFileNameA(m, name, MAX_PATH);
     const char* base = strrchr(name, '\\');
-    return Format("%s+0x%llx", base ? base + 1 : name,
-                  static_cast<unsigned long long>(reinterpret_cast<const uint8_t*>(addr) - reinterpret_cast<const uint8_t*>(m)));
+    char b[MAX_PATH + 32];
+    snprintf(b, sizeof(b), "%s+0x%llx", base ? base + 1 : name,
+             static_cast<unsigned long long>(reinterpret_cast<const uint8_t*>(addr) - reinterpret_cast<const uint8_t*>(m)));
+    return b;
+}
+
+typedef BOOL(WINAPI* MiniDumpWriteDumpFn)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+
+// MINIDUMP_EXCEPTION_INFORMATION, which dbghelp declares with 4-byte packing (before 2.0.2 this
+// was declared with default packing: the pointer sat at the wrong offset and every dump was empty).
+#pragma pack(push, 4)
+struct DumpExceptionInfo {
+    DWORD ThreadId;
+    EXCEPTION_POINTERS* ExceptionPointers;
+    BOOL ClientPointers;
+};
+#pragma pack(pop)
+static_assert(sizeof(DumpExceptionInfo) == 16, "MINIDUMP_EXCEPTION_INFORMATION layout");
+
+#define RD_WIDE2(x) L##x
+#define RD_WIDE(x) RD_WIDE2(x)
+
+bool IsFatalCode(DWORD code) {
+    return code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_STACK_OVERFLOW ||
+           code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_PRIV_INSTRUCTION || code == EXCEPTION_IN_PAGE_ERROR ||
+           code == 0xC0000409 /* fail fast */ || code == 0xC0000374 /* heap corruption */;
+}
+
+void LogFault(const char* what, EXCEPTION_POINTERS* e, void* const* frames, USHORT count) {
+    Log("%s 0x%08lx at %s (thread %lu), info %llx %llx", what, e->ExceptionRecord->ExceptionCode,
+        ModuleOffset(e->ExceptionRecord->ExceptionAddress).c_str(), GetCurrentThreadId(),
+        static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[0]),
+        static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[1]));
+    // The stack from the faulting frame on (the frames before it are this handler and ntdll's
+    // exception dispatch).
+    USHORT first = 0;
+    for (USHORT i = 0; i < count; ++i)
+        if (frames[i] == e->ExceptionRecord->ExceptionAddress) {
+            first = i;
+            break;
+        }
+    for (USHORT i = first; i < count; ++i) Log("  stack %2u: %s", i - first, ModuleOffset(frames[i]).c_str());
+}
+
+std::atomic<bool> g_dumped{false};
+
+void WriteDump(EXCEPTION_POINTERS* e) {
+    if (g_dumped.exchange(true)) return;
+    wchar_t sys[MAX_PATH] = {};
+    GetSystemDirectoryW(sys, MAX_PATH);  // Windows' dbghelp, not an older copy something else ships
+    HMODULE dbghelp = LoadLibraryW((std::wstring(sys) + L"\\dbghelp.dll").c_str());
+    if (!dbghelp) dbghelp = LoadLibraryW(L"dbghelp.dll");
+    auto write = dbghelp ? reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(dbghelp, "MiniDumpWriteDump")) : nullptr;
+    if (!write) {
+        Log("crash dump not written: dbghelp.dll unavailable");
+        return;
+    }
+    const std::wstring path = g_exeDir + RD_WIDE(RD_PRODUCT) L"-crash.dmp";
+    DumpExceptionInfo info = {GetCurrentThreadId(), e, FALSE};
+    // MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo, then plain MiniDumpNormal.
+    for (const int flags : {0x40 | 0x1000, 0}) {
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) {
+            Log("crash dump not written: couldn't create the file (%lu)", GetLastError());
+            g_dumped = false;
+            return;
+        }
+        const BOOL ok = write(GetCurrentProcess(), GetCurrentProcessId(), f, flags, &info, nullptr, nullptr);
+        const DWORD err = ok ? 0 : GetLastError();
+        LARGE_INTEGER size = {};
+        GetFileSizeEx(f, &size);
+        CloseHandle(f);
+        if (ok && size.QuadPart > 0) {
+            Log("wrote " RD_PRODUCT "-crash.dmp (%lld KB)", size.QuadPart / 1024);
+            return;
+        }
+        Log("crash dump attempt failed (flags 0x%x, error 0x%08lx)", flags, err);
+    }
+    g_dumped = false;  // the last-chance filter may try again
 }
 
 LONG CALLBACK OnException(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
-        code != 0xC0000409)
-        return EXCEPTION_CONTINUE_SEARCH;
+    if (!IsFatalCode(code)) return EXCEPTION_CONTINUE_SEARCH;
     void* frames[32];
     const USHORT count = RtlCaptureStackBackTrace(0, 32, frames, nullptr);
-    bool ours = false;
+    bool ours = false;  // this add-on on the stack (frame 0 is this handler, so it's skipped)
     for (USHORT i = 1; i < count && !ours; ++i) {
         HMODULE m = nullptr;
         ours = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                   static_cast<LPCWSTR>(frames[i]), &m) && m == g_self;
     }
-    if (!ours || ++g_faults > 3) return EXCEPTION_CONTINUE_SEARCH;
-    Log("EXCEPTION 0x%08lx at %s (thread %lu)", code, ModuleOffset(e->ExceptionRecord->ExceptionAddress).c_str(),
-        GetCurrentThreadId());
-    for (USHORT i = 0; i < count; ++i) Log("  stack %2u: %s", i, ModuleOffset(frames[i]).c_str());
+    if (ours) {
+        const int n = ++g_faults;
+        if (n > 3) return EXCEPTION_CONTINUE_SEARCH;
+        LogFault("EXCEPTION", e, frames, count);
+        if (n == 1) WriteDump(e);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // 2.0.2: faults elsewhere too (the game, its driver, other mods), each place once, with a short
+    // stack. Seen before any handler runs, so some are handled (REFramework's at startup): the
+    // last one before the log ends is the one that ended the game. The unhandled filter below
+    // confirms it and writes the dump.
+    static std::mutex m;
+    static std::vector<void*> seen;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        void* at = e->ExceptionRecord->ExceptionAddress;
+        if (seen.size() >= 24 || std::find(seen.begin(), seen.end(), at) != seen.end()) return EXCEPTION_CONTINUE_SEARCH;
+        seen.push_back(at);
+    }
+    LogFault("fault outside " RD_PRODUCT " (may be handled)", e, frames, count < 16 ? count : 16);
     return EXCEPTION_CONTINUE_SEARCH;
 }
+
+// Last chance: nothing handled it, the game is ending. Logs it, writes the dump, then hands it to
+// the filter that was there before (REFramework's or the game's crash reporter). Installed at
+// load and again when REFramework starts the plugin, since others may install their own later.
+LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
+
+LONG WINAPI OnUnhandled(EXCEPTION_POINTERS* e) {
+    void* frames[32];
+    const USHORT count = RtlCaptureStackBackTrace(0, 32, frames, nullptr);
+    LogFault("UNHANDLED (the game ends)", e, frames, count);
+    WriteDump(e);
+    return g_prevFilter ? g_prevFilter(e) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+}  // namespace
+
+void rd_InstallCrashFilter() {
+    LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(&OnUnhandled);
+    if (prev != &OnUnhandled) g_prevFilter = prev;
+}
+
+namespace {
 
 // ---------------------------------------------------------------- shader ids
 //
@@ -150,7 +276,7 @@ std::mutex g_pipeMutex;
 std::unordered_map<uint64_t, ShaderInfo> g_shaders;              // shader object -> id
 std::unordered_map<uint32_t, std::vector<Decl>> g_decls;         // id -> registers it declares
 size_t g_counts[3] = {};                                          // vertex, pixel, compute shaders seen
-std::unordered_set<uint32_t> g_dumpPs, g_dumpCs, g_dumpVs;        // ReShade.ini DumpShaders
+std::unordered_set<uint32_t> g_dumpPs, g_dumpCs, g_dumpVs;        // <product>.ini DumpShaders
 
 uint32_t Fnv(const void* data, size_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -917,14 +1043,22 @@ void DrawCaptureTool() {
 
 }  // namespace rd
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     switch (reason) {
         case DLL_PROCESS_ATTACH:
-            if (!reshade::register_addon(module)) return FALSE;
             g_loadTick = GetTickCount64();
             OpenLog();
             g_self = module;
+            // 1.x (the ReShade add-on) still installed: it would replace the TAA too. 2.0 stays out of
+            // the way (no hooks) and says so in its menu until <product>.addon64 is removed.
+            if (GetFileAttributesW((g_exeDir + L"" RD_PRODUCT ".addon64").c_str()) != INVALID_FILE_ATTRIBUTES) {
+                Log(RD_PRODUCT " 1.x (" RD_PRODUCT ".addon64, ReShade add-on) is still installed: 2.0 is off until it's removed");
+                rdx_Blocked = true;
+                break;
+            }
+            rdx_InstallEarly(module);  // the game's D3D11 calls (REFramework loads us before it makes its device)
             g_veh = AddVectoredExceptionHandler(1, &OnException);
+            rd_InstallCrashFilter();
             LoadDumpList();
             reshade::get_config_value(nullptr, RD_PRODUCT, "CaptureHotkey", g_captureHotkey);
             reshade::register_event<reshade::addon_event::init_resource>(&OnInitResource);
@@ -959,9 +1093,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             rd::UpscalerInit();
             break;
         case DLL_PROCESS_DETACH:
-            rd::UpscalerShutdown();
+            // A log that ends without this line (or an UNHANDLED one) means the process was killed
+            // outright: a fail-fast, the driver, or a crash reporter that terminated it.
+            Log("unloading (%s)", reserved ? "the game is exiting" : "plugin unloaded");
+            if (g_log) fflush(g_log);
+            if (!rdx_Blocked) rd::UpscalerShutdown();
             if (g_veh) RemoveVectoredExceptionHandler(g_veh);
-            reshade::unregister_addon(module);
             if (g_log) fclose(g_log);
             break;
     }

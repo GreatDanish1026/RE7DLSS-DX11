@@ -1,7 +1,11 @@
-# Builds bin\RE7DLSS-DX11.addon64 with MSVC (Visual Studio 2022+ with C++ tools).
+# RE7DLSS-DX11 2.0 (no ReShade): builds bin\RE7DLSS-DX11.dll, a REFramework plugin holding the whole
+# add-on and the rdx D3D11 hook layer (src\rdx) that replaces ReShade. MSVC (Visual Studio 2022+ with
+# C++ tools).
 # Usage: .\build.ps1 [-Install] [-Package] [-GameDir <folder of re7.exe>]
-#   -Install  copies the add-on, nvngx_dlss.dll and the REFramework script into the game folder
-#             (game closed). The game must be on the Steam beta branch dx11_non-rt.
+#   -Install  copies RE7DLSS-DX11.dll to reframework\plugins, nvngx_dlss.dll, the FSR runtime and the
+#             REFramework script into the game folder (game closed). A 1.x install there
+#             (RE7DLSS-DX11.addon64 for ReShade) is switched off by renaming it to *.1x-off, so the two
+#             never run together. The game must be on the Steam beta branch dx11_non-rt.
 #   -Package  makes bin\release\RE7DLSS-DX11-<version>.zip for Fluffy Mod Manager: one folder,
 #             RE7DLSS-DX11, with modinfo.ini and the files as they go in the game folder, including
 #             REFramework's TDB49 build (third_party\reframework\SOURCE.md).
@@ -23,11 +27,17 @@ $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Componen
 if (-not $vs) { throw "Visual Studio with the C++ x64 tools not found." }
 $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
 
-$obj = "$root\bin\obj"
+$obj = "$root\bin\obj2"
 New-Item -ItemType Directory -Force $obj | Out-Null
-$addon = "$root\bin\$name.addon64"
+$dll = "$root\bin\$name.dll"
 
-# ReShade add-on headers in third_party\reshade match ReShade 6.8.0.
+# src\rdx comes first: its reshade.hpp stands in for ReShade's (third_party\reshade: ReShade 6.8.0's
+# add-on headers, for the API types).
+$inc = "/I `"$root\src\rdx`" /I `"$obj`" /I `"$root\src`" /I `"$root\third_party\imgui`" /I `"$root\third_party\reshade\include`" " +
+       "/I `"$root\third_party\dlss\include`" /I `"$root\third_party\fidelityfx\api\include`" /I `"$root\third_party\fidelityfx\upscalers\include`""
+$sources = @("main.cpp", "upscaler.cpp", "dlss.cpp", "bridge.cpp", "fsr.cpp", "refplugin.cpp",
+             "rdx\rdx_events.cpp", "rdx\rdx_api.cpp", "rdx\rdx_hooks.cpp", "rdx\rdx_overlay.cpp", "rdx\rdx_convert.cpp") |
+           ForEach-Object { "`"$root\src\$_`"" }
 $cmd = @(
     "call `"$vcvars`" >nul",
     "fxc /nologo /T vs_5_0 /E VsMain /O3 /Vn kBlitVs /Fh `"$obj\blit_vs.h`" `"$root\src\blit.hlsl`" >nul",
@@ -36,20 +46,18 @@ $cmd = @(
     "fxc /nologo /T vs_5_0 /E VsMain /O3 /Vn kDownVs /Fh `"$obj\down_vs.h`" `"$root\src\downsample.hlsl`" >nul",
     "fxc /nologo /T ps_5_0 /E PsMain /O3 /Vn kDownPs /Fh `"$obj\down_ps.h`" `"$root\src\downsample.hlsl`" >nul",
     "fxc /nologo /T cs_5_0 /E main /O3 /Vn kMvFixCs /Fh `"$obj\mvfix_cs.h`" `"$root\src\mvfix.hlsl`" >nul",
+    "fxc /nologo /T cs_5_0 /E main /O3 /Vn kExposureCs /Fh `"$obj\exposure_cs.h`" `"$root\src\exposure.hlsl`" >nul",
     "fxc /nologo /T cs_5_0 /E main /O3 /Vn kEffMaskCs /Fh `"$obj\effmask_cs.h`" `"$root\src\effmask.hlsl`" >nul",
     "fxc /nologo /T cs_5_0 /E main /O3 /Vn kEffViewCs /Fh `"$obj\effview_cs.h`" `"$root\src\effview.hlsl`" >nul",
-    "fxc /nologo /T cs_5_0 /E main /O3 /Vn kExposureCs /Fh `"$obj\exposure_cs.h`" `"$root\src\exposure.hlsl`" >nul",
-    ("cl /nologo /std:c++17 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX " +
-     "/I `"$obj`" /I `"$root\third_party\imgui`" /I `"$root\third_party\reshade\include`" /I `"$root\third_party\dlss\include`" " +
-     "/I `"$root\third_party\fidelityfx\api\include`" /I `"$root\third_party\fidelityfx\upscalers\include`" " +
-     "/Fo`"$obj\\`" `"$root\src\main.cpp`" `"$root\src\upscaler.cpp`" `"$root\src\dlss.cpp`" " +
-     "`"$root\src\bridge.cpp`" `"$root\src\fsr.cpp`" " +
+    "cl /nologo /c /O2 /MT /W3 /Fo`"$obj\\`" `"$root\src\rdx\rdx_slots.c`"",
+    ("cl /nologo /std:c++17 /O2 /EHsc /MT /W3 /MP /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX $inc /Fo`"$obj\\`" " +
+     ($sources -join ' ') + " `"$obj\rdx_slots.obj`" " +
      "user32.lib advapi32.lib ole32.lib d3d11.lib d3d12.lib dxgi.lib `"$root\third_party\dlss\lib\nvsdk_ngx_s.lib`" " +
-     "/link /DLL /OUT:`"$addon`" /PDB:`"$obj\$name.pdb`" /DEBUG")
+     "/link /DLL /OUT:`"$dll`" /PDB:`"$obj\$name.pdb`" /DEBUG /OPT:REF")
 ) -join " && "
 cmd /c $cmd
 if ($LASTEXITCODE) { throw "build failed" }
-Write-Host "Built $addon"
+Write-Host "Built $dll"
 
 # NVIDIA's signed DLSS runtime (310.9.16; not in git).
 $ngx = "$root\third_party\bin\nvngx_dlss.dll"
@@ -61,13 +69,19 @@ if ($Install) {
     if (-not (Test-Path $ngx)) { throw "nvngx_dlss.dll not found in third_party\bin" }
     if (-not (Test-Path "$GameDir\$exe")) { throw "$exe not found in $GameDir (pass -GameDir)" }
     if (Get-Process ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue) { throw "Close the game first." }
-    Copy-Item $addon, $ngx $GameDir -Force
+    if (-not (Test-Path "$GameDir\dinput8.dll")) { Write-Warning "REFramework (dinput8.dll) not installed: $name 2.0 is a REFramework plugin and needs it" }
+    New-Item -ItemType Directory -Force "$GameDir\reframework\plugins", "$GameDir\reframework\autorun" | Out-Null
+    Copy-Item $dll "$GameDir\reframework\plugins" -Force
+    Copy-Item $ngx $GameDir -Force
     foreach ($f in $ffxFiles) { Copy-Item "$ffx\$f" $GameDir -Force }
     # REFramework companion script: sets the render scale for the render resolution dropdown.
-    if (Test-Path "$GameDir\reframework") {
-        New-Item -ItemType Directory -Force "$GameDir\reframework\autorun" | Out-Null
-        Copy-Item "$root\reframework\$name.lua" "$GameDir\reframework\autorun" -Force
-    } else { Write-Warning "REFramework not installed: the render resolution dropdown needs it" }
+    Copy-Item "$root\reframework\$name.lua" "$GameDir\reframework\autorun" -Force
+    # 1.x (the ReShade add-on) off, so it and 2.0 never both replace the TAA.
+    $old = "$GameDir\$name.addon64"
+    if (Test-Path $old) {
+        Move-Item $old "$old.1x-off" -Force
+        Write-Host "Switched off 1.x: $name.addon64 -> $name.addon64.1x-off"
+    }
     Write-Host "Installed to $GameDir"
 }
 
@@ -79,10 +93,11 @@ if ($Package) {
     $stage = "$root\bin\release\$name-$version"
     $mod = "$stage\$name"
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-    New-Item -ItemType Directory -Force "$mod\reframework\autorun", "$mod\$name-licenses" | Out-Null
+    New-Item -ItemType Directory -Force "$mod\reframework\autorun", "$mod\reframework\plugins", "$mod\$name-licenses" | Out-Null
 
     # Files installed into the game folder (where re7.exe is).
-    Copy-Item $addon, $ngx, $refw $mod
+    Copy-Item $ngx, $refw $mod
+    Copy-Item $dll "$mod\reframework\plugins"
     foreach ($f in $ffxFiles) { Copy-Item "$ffx\$f" $mod }
     Copy-Item "$root\reframework\$name.lua" "$mod\reframework\autorun"
     Copy-Item "$root\README.md" "$mod\$name-README.md"
@@ -97,7 +112,7 @@ if ($Package) {
     @(
         "name=$name - DLSS and FSR for Resident Evil 7 (DirectX 11 version)",
         "version=v$version",
-        "description=For the DirectX 11 (non-ray-tracing) version of Resident Evil 7 (Steam beta branch dx11_non-rt). Replaces the game's TAA with NVIDIA DLSS or AMD FSR 3.1 / FSR 4: native anti-aliasing, or upscaling with the game's bloom, tonemapping, lens effects and film grain at full resolution; an effect mask against ghosting on particles and effects; sharper textures and a sharpening slider. Includes REFramework (TDB49 build) for the render resolution dropdown. DLSS needs an NVIDIA RTX card, FSR any Direct3D 12 capable card; ReShade 6.8+ with add-on support. Settings: ReShade overlay (Home), Add-ons tab, $name; F9 switches upscaling on and off.",
+        "description=For the DirectX 11 (non-ray-tracing) version of Resident Evil 7 (Steam beta branch dx11_non-rt). Replaces the game's TAA with NVIDIA DLSS or AMD FSR 3.1 / FSR 4: native anti-aliasing, or upscaling with the game's bloom, tonemapping, lens effects and film grain at full resolution; an effect mask against ghosting on particles and effects; sharper textures and a sharpening slider. A REFramework plugin (included: REFramework's TDB49 build); ReShade is no longer needed. DLSS needs an NVIDIA RTX card, FSR any Direct3D 12 capable card. Settings: REFramework's menu (Insert), $name; F9 switches upscaling on and off. Uninstall 1.x first.",
         "author=GreatDanish"
     ) | Set-Content "$mod\modinfo.ini" -Encoding ascii
 

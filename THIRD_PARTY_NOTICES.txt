@@ -1,13 +1,19 @@
 Third-party notices
 ===================
 
-RE7DLSS-DX11.addon64 is compiled against the following headers, which are
-included in the source repository under third_party/.
+RE7DLSS-DX11.dll (a REFramework plugin) is compiled against the following headers,
+which are included in the source repository under third_party/.
 
 ----------------------------------------------------------------------------
 ReShade add-on API headers (third_party/reshade/include)
 https://github.com/crosire/reshade
 ----------------------------------------------------------------------------
+Since 2.0 RE7DLSS-DX11 doesn't need ReShade: its own D3D11 hook layer (src/rdx)
+serves ReShade's add-on API types and events, which the add-on code is
+written against. src/rdx/rdx_convert.cpp is ReShade 6.8's
+d3d11_impl_type_convert.cpp (format, view, sampler and resource description
+conversions), adapted; same licence as below.
+
 Copyright 2014 Patrick Mours. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
